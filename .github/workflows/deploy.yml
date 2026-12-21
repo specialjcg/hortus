@@ -72,16 +72,23 @@ jobs:
           echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
           echo "StrictHostKeyChecking no" >> ~/.ssh/config
-          ssh-keyscan -p 9999 VPS-779132.ssh.vps1euro.fr >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      # SSH passe par le tunnel Cloudflare (route ssh-vps -> sshd du VPS),
+      # plus par la passerelle du port 9999.
+      - name: Install cloudflared
+        run: |
+          curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared.deb
 
       - name: Deploy
         run: |
-          HOST="root@VPS-779132.ssh.vps1euro.fr"
-          OPTS="-o Port=9999 -i ~/.ssh/id_deploy -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
+          HOST="root@ssh-vps.eigenplay.com"
+          OPTS=(-o "ProxyCommand=cloudflared access ssh --hostname %h" -i ~/.ssh/id_deploy
+                -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 
-          # Retry : le SSH d'entrée (port 9999) coupe par intermittence et
-          # bloque parfois les IP des runners plusieurs minutes ; on rejoue
-          # la même commande sans re-builder, fenêtre ~7 min.
+          # Retry : une coupure réseau ou un redémarrage de cloudflared côté VPS
+          # ne doit pas faire échouer le déploiement ; on rejoue la même commande
+          # sans re-builder, fenêtre ~7 min.
           retry() {
             local n=0 max=15 delay=30
             until "$@"; do
@@ -93,14 +100,14 @@ jobs:
           }
 
           # 1. Binaire en staging (.new) — service encore up, évite "text file busy".
-          retry scp $OPTS backend/target/release/hortus-backend "$HOST:/opt/hortus/hortus-backend.new"
+          retry scp "${OPTS[@]}" backend/target/release/hortus-backend "$HOST:/opt/hortus/hortus-backend.new"
           # 2. Statique en tarball (un seul fichier : un retry scp l'écrase
           #    proprement, alors que scp -r d'un dossier interrompu copiait
           #    DANS le dossier partiel → fichiers tronqués promus en prod).
           tar czf static.tgz -C package static
-          retry scp $OPTS static.tgz "$HOST:/opt/hortus/static.tgz"
-          retry scp $OPTS package/data/species.json "$HOST:/opt/hortus/species.json.new"
-          retry scp $OPTS package/data/roadmap.json "$HOST:/opt/hortus/roadmap.json.new"
+          retry scp "${OPTS[@]}" static.tgz "$HOST:/opt/hortus/static.tgz"
+          retry scp "${OPTS[@]}" package/data/species.json "$HOST:/opt/hortus/species.json.new"
+          retry scp "${OPTS[@]}" package/data/roadmap.json "$HOST:/opt/hortus/roadmap.json.new"
 
           # 3. Finalisation en une connexion. La DB SQLite (/opt/hortus/data/
           #    hortus.db) n'est jamais touchée, sauvegarde .bak avant restart.
@@ -152,7 +159,7 @@ jobs:
           echo "=== SERVICE ===" && systemctl status hortus --no-pager | head -6
           FINALIZE
           )
-          retry ssh $OPTS "$HOST" "$REMOTE"
+          retry ssh "${OPTS[@]}" "$HOST" "$REMOTE"
 
       - name: Cleanup SSH key
         if: always()
