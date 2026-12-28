@@ -1,4 +1,4 @@
-name: Deploy to VPS
+name: Deploy
 
 on:
   workflow_dispatch:
@@ -9,19 +9,17 @@ on:
       - 'docs/**'
       - '.claude/**'
 
-# Un seul déploiement à la fois : deux runs simultanés se marchent dessus
-# (static.new, arrêt du service) et laissent le site en 502.
+permissions:
+  contents: write
+
 concurrency:
-  group: deploy-vps
-  cancel-in-progress: false
+  group: deploy
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build-and-deploy:
-    # Même distribution que le VPS (Ubuntu 22.04, glibc 2.35) : HiGHS (C++)
-    # compilé sur un runner récent exigeait GLIBC_2.38 → service KO au démarrage.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
@@ -33,9 +31,7 @@ jobs:
           workspaces: backend
       - name: Build release binary
         working-directory: backend
-        # Le VPS est un Ivy Bridge (AVX sans AVX2/FMA/BMI2) : l'image ubuntu-26.04
-        # compile le C (SQLite bundled) en x86-64-v3 par défaut → SIGILL au démarrage.
-        # HiGHS (C++, via good_lp) : même contrainte → CXXFLAGS.
+        # Keep the binary portable across hosts without AVX2/FMA (an earlier build died with SIGILL).
         env:
           CFLAGS: -march=x86-64-v2
           CXXFLAGS: -march=x86-64-v2
@@ -65,111 +61,14 @@ jobs:
           mkdir -p package/data
           cp backend/data/species.json backend/data/roadmap.json package/data/
 
-      # --- Deploy to VPS ---
-      - name: Setup SSH key
+      # The host polls the latest release and installs it: no inbound access needed.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: deploy-${{ github.run_number }}.${{ github.run_attempt }}
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
-          echo "StrictHostKeyChecking no" >> ~/.ssh/config
-
-      # SSH passe par le tunnel Cloudflare (route ssh-vps -> sshd du VPS),
-      # plus par la passerelle du port 9999.
-      - name: Install cloudflared
-        run: |
-          curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i cloudflared.deb
-
-      - name: Deploy
-        run: |
-          HOST="root@ssh-vps.eigenplay.com"
-          OPTS=(-o "ProxyCommand=cloudflared access ssh --hostname %h" -i ~/.ssh/id_deploy
-                -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
-
-          # Retry : une coupure réseau ou un redémarrage de cloudflared côté VPS
-          # ne doit pas faire échouer le déploiement ; on rejoue la même commande
-          # sans re-builder, fenêtre ~7 min.
-          retry() {
-            local n=0 max=15 delay=30
-            until "$@"; do
-              n=$((n+1))
-              if [ "$n" -ge "$max" ]; then echo "::error::échec après $max essais: $*"; return 1; fi
-              echo "::warning::essai $n/$max échoué, retry dans ${delay}s..."
-              sleep "$delay"
-            done
-          }
-
-          # 1. Binaire en staging (.new) — service encore up, évite "text file busy".
-          retry scp "${OPTS[@]}" backend/target/release/hortus-backend "$HOST:/opt/hortus/hortus-backend.new"
-          # 2. Statique en tarball (un seul fichier : un retry scp l'écrase
-          #    proprement, alors que scp -r d'un dossier interrompu copiait
-          #    DANS le dossier partiel → fichiers tronqués promus en prod).
-          tar czf static.tgz -C package static
-          retry scp "${OPTS[@]}" static.tgz "$HOST:/opt/hortus/static.tgz"
-          retry scp "${OPTS[@]}" package/data/species.json "$HOST:/opt/hortus/species.json.new"
-          retry scp "${OPTS[@]}" package/data/roadmap.json "$HOST:/opt/hortus/roadmap.json.new"
-
-          # 3. Finalisation en une connexion. La DB SQLite (/opt/hortus/data/
-          #    hortus.db) n'est jamais touchée, sauvegarde .bak avant restart.
-          #    Script idempotent : la gateway coupe parfois en plein milieu et
-          #    retry le rejoue — chaque mv est gardé par l'existence du .new.
-          REMOTE=$(cat <<'FINALIZE'
-          set -e
-          # Extraction AVANT l'arrêt du service : si le tar échoue (ex. uid du
-          # tarball hors plage du conteneur → --no-same-owner), on abandonne
-          # sans fenêtre 502. Le service n'est stoppé qu'une fois static.new prêt.
-          if [ -f /opt/hortus/static.tgz ]; then
-            rm -rf /opt/hortus/static.new
-            mkdir -p /opt/hortus/static.new
-            tar xzf /opt/hortus/static.tgz -C /opt/hortus/static.new --strip-components=1 --no-same-owner
-          fi
-          systemctl stop hortus || true
-          [ -f /opt/hortus/data/hortus.db ] && cp -f /opt/hortus/data/hortus.db /opt/hortus/data/hortus.db.bak || true
-          if [ -f /opt/hortus/hortus-backend.new ]; then
-            mv -f /opt/hortus/hortus-backend.new /opt/hortus/hortus-backend
-          fi
-          if [ -d /opt/hortus/static.new ]; then
-            rm -rf /opt/hortus/static
-            mv /opt/hortus/static.new /opt/hortus/static
-            rm -f /opt/hortus/static.tgz
-          fi
-          if [ -f /opt/hortus/species.json.new ]; then
-            mv -f /opt/hortus/species.json.new /opt/hortus/data/species.json
-          fi
-          if [ -f /opt/hortus/roadmap.json.new ]; then
-            mv -f /opt/hortus/roadmap.json.new /opt/hortus/data/roadmap.json
-          fi
-          chmod 750 /opt/hortus/hortus-backend
-          chown -R hortus:hortus /opt/hortus
-          chmod 755 /opt/hortus /opt/hortus/static
-          find /opt/hortus/static -type f -exec chmod 644 {} \;
-          chmod -R o+rX /opt/hortus/static
-          chmod o+x /opt/hortus
-          systemctl restart hortus
-          sleep 2
-          systemctl is-active hortus
-          # nginx : l'API ne vit plus que sous /api/. Migration idempotente de
-          # l'ancienne liste blanche de chemins ; restauration si nginx -t échoue.
-          NGX=/etc/nginx/sites-available/hortus
-          if [ -f "$NGX" ] && grep -q 'location ~ ^/(api|' "$NGX"; then
-            cp -f "$NGX" /root/nginx-hortus.bak-ci
-            sed -i 's#^\(\s*\)location ~ ^/(api|[^{]*{#\1location /api/ {#' "$NGX"
-            if nginx -t; then systemctl reload nginx; else cp -f /root/nginx-hortus.bak-ci "$NGX"; fi
-          fi
-          echo "=== SERVICE ===" && systemctl status hortus --no-pager | head -6
-          FINALIZE
-          )
-          retry ssh "${OPTS[@]}" "$HOST" "$REMOTE"
-
-      - name: Cleanup SSH key
-        if: always()
-        run: rm -f ~/.ssh/id_deploy
-
-      - name: Smoke test
-        run: |
-          sleep 3
-          curl -sf https://hortus.eigenplay.com/api/health
-          # Plus de liste blanche : un chemin hors /api/ est servi par le front.
-          curl -sf https://hortus.eigenplay.com/health | grep -qi "<html"
-          curl -sf -o /dev/null https://hortus.eigenplay.com/
-          echo "Site OK"
+          cp backend/target/release/hortus-backend package/
+          tar -czf hortus.tar.gz -C package hortus-backend static data
+          sha256sum hortus.tar.gz > hortus.tar.gz.sha256
+          gh release create "$TAG" hortus.tar.gz hortus.tar.gz.sha256 \
+            --target "$GITHUB_SHA" --title "$TAG" --notes "Build of $GITHUB_SHA" --latest
